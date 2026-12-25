@@ -10,16 +10,18 @@
 //   2. client.provider.list(...)     — background refinement. The config hook runs during
 //      init, when the server call can time out, so it must never gate startup.
 //
-// The cache holds every provider on models.dev (200+), most of which this machine
-// cannot use, so ranking is scoped to providers the config actually references
-// (existing agent/small_model refs plus explicit `provider:` entries) — otherwise
-// the router would pick an unreachable model and every call would 404.
+// The cache holds every provider on models.dev (200+) and lists models that are no
+// longer actually served (e.g. beam-free), so ranking is scoped both to providers
+// the config references and to the last live-verified availability set persisted by
+// a successful client.provider.list(...) call. That prevents pinning a cache-only
+// model before the live refresh completes.
 //
 // Progress is appended to <data>/opencode/log/model-router.log, which remains
 // the source of truth. Console output is suppressed by default to avoid a TUI
 // startup glitch; set OPENCODE_MODEL_ROUTER_VERBOSE=1 to mirror to stderr.
 
-import { readFileSync, statSync, appendFileSync } from "node:fs"
+import { readFileSync, statSync, appendFileSync, writeFileSync, mkdirSync } from "node:fs"
+import { dirname } from "node:path"
 import { homedir } from "node:os"
 
 const AGENT_TIER = {
@@ -32,6 +34,7 @@ const AGENT_TIER = {
   "python-pro": "code",
   "rust-pro": "code",
   "go-pro": "code",
+  "kotlin-pro": "code",
   "typescript-pro": "code",
   refactorer: "code",
   "ops-specialist": "code",
@@ -45,11 +48,17 @@ const AGENT_TIER = {
 
 const DEFAULT_TIER = "code"
 const CATALOG_TIMEOUT_MS = 5_000
+const VERIFIED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000
 
 const cachePath = () =>
   process.env.XDG_CACHE_HOME
     ? `${process.env.XDG_CACHE_HOME}/opencode/models.json`
     : `${homedir()}/.cache/opencode/models.json`
+
+const verifiedPath = () =>
+  process.env.XDG_CACHE_HOME
+    ? `${process.env.XDG_CACHE_HOME}/opencode/model-router-verified.json`
+    : `${homedir()}/.cache/opencode/model-router-verified.json`
 
 const logPath = () =>
   process.env.XDG_DATA_HOME
@@ -69,6 +78,21 @@ const log = (msg) => {
 }
 
 const isFree = (m) => (m.cost?.input ?? 1) === 0 && (m.cost?.output ?? 1) === 0
+
+const modelRef = (value) => {
+  if (typeof value === "string") return value
+  if (value && typeof value === "object" && value.providerID && value.model) {
+    return `${value.providerID}/${value.model}`
+  }
+  return undefined
+}
+
+const modelKey = (value) => {
+  const ref = modelRef(value)
+  if (!ref) return undefined
+  const i = ref.search(/[#~]/)
+  return i >= 0 ? ref.slice(0, i) : ref
+}
 
 const withTimeout = (promise) => {
   let timeout
@@ -107,14 +131,17 @@ const rank = (models, preferredProvider, tier) => {
     .sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref))
 }
 
-const toCatalog = (providers) => {
+const toCatalog = (providers, verified) => {
   const models = []
   const available = new Set()
 
   for (const p of providers) {
     for (const [id, m] of Object.entries(p.models ?? {})) {
+      const ref = `${p.id}/${id}`
+      if (m.tool_call === false || m.status === "deprecated") continue
+      if (verified && !verified.has(ref)) continue
       models.push({ ...m, id, providerID: p.id })
-      if (m.tool_call !== false && m.status !== "deprecated") available.add(`${p.id}/${id}`)
+      available.add(ref)
     }
   }
 
@@ -136,23 +163,40 @@ export default async ({ client, directory }) => {
   let picks = { heavy: undefined, code: undefined, fast: undefined }
   let available = new Set()
   let usable = null
+  let verified = (() => {
+    try {
+      const json = JSON.parse(readFileSync(verifiedPath(), "utf8"))
+      const refs = Array.isArray(json?.available) ? json.available : []
+      if (!refs.length || Date.now() - Date.parse(json.updatedAt ?? 0) > VERIFIED_MAX_AGE_MS) {
+        return null
+      }
+      return new Set(refs)
+    } catch {
+      return null
+    }
+  })()
 
   // Providers this install can actually call: those already referenced by the
   // config (agent models, model/small_model) plus explicit `provider:` entries.
   const referencedProviders = (cfg) => {
     const set = new Set()
     const add = (ref) => {
-      if (typeof ref !== "string") return
-      const i = ref.indexOf("/")
-      if (i > 0) set.add(ref.slice(0, i))
+      const key = modelKey(ref)
+      if (key) {
+        const i = key.indexOf("/")
+        if (i > 0) set.add(key.slice(0, i))
+      }
     }
 
     add(cfg?.model)
     add(cfg?.small_model)
-    for (const entry of Object.values(cfg?.agent ?? {})) {
-      if (entry && typeof entry === "object") add(entry.model)
+    for (const map of [cfg?.agent, cfg?.agents]) {
+      for (const entry of Object.values(map ?? {})) {
+        if (entry && typeof entry === "object") add(entry.model)
+      }
     }
     for (const key of Object.keys(cfg?.provider ?? {})) set.add(key)
+    for (const key of Object.keys(cfg?.providers ?? {})) set.add(key)
 
     if (!set.size) set.add("opencode") // built-in free provider needs no credentials
     return set
@@ -169,36 +213,41 @@ export default async ({ client, directory }) => {
       return
     }
 
-    const next = toCatalog(inScope)
+    const next = toCatalog(inScope, verified)
     picks = next.picks
     available = next.available
 
-    const agents = cfg?.agent
-    if (!agents || typeof agents !== "object") {
-      log(
-        `${source}: catalog=${next.count} providers=${inScope.length}/${providers.length} ${describe(picks)} — no cfg.agent map, nothing to route`,
-      )
-      return
-    }
-
     let changed = 0
-    for (const [name, entry] of Object.entries(agents)) {
-      if (!entry || typeof entry !== "object") continue
-      const tier = AGENT_TIER[name] ?? DEFAULT_TIER
-      const ref = picks[tier]
-      if (!ref || entry.model === ref) continue
-      entry.model = ref
-      changed++
-      log(`${name} -> ${ref} (tier=${tier})`)
+    for (const map of [cfg?.agent, cfg?.agents]) {
+      if (!map || typeof map !== "object") continue
+      for (const [name, entry] of Object.entries(map)) {
+        if (!entry || typeof entry !== "object") continue
+        const tier = AGENT_TIER[name] ?? DEFAULT_TIER
+        const ref = picks[tier]
+        if (!ref || entry.model === ref) continue
+        entry.model = ref
+        changed++
+        log(`${name} -> ${ref} (tier=${tier})`)
+      }
     }
 
-    if (typeof cfg?.small_model === "string" && !available.has(cfg.small_model) && picks.fast) {
+    if (!changed) {
+      log(`${source}: no cfg.agent/agents map to route`)
+    }
+
+    if (typeof cfg?.small_model === "string" && !available.has(modelKey(cfg.small_model)) && picks.fast) {
       log(`small_model ${cfg.small_model} missing/deprecated -> ${picks.fast}`)
       cfg.small_model = picks.fast
     }
 
+    const rootKey = modelKey(cfg?.model)
+    if (rootKey && !available.has(rootKey) && picks.code) {
+      log(`model ${cfg.model} missing/deprecated -> ${picks.code}`)
+      cfg.model = picks.code
+    }
+
     log(
-      `${source}: catalog=${next.count} providers=${inScope.length}/${providers.length} scope=[${[...usable].join(",")}] ${describe(picks)} agents_changed=${changed}`,
+      `${source}: catalog=${next.count} providers=${inScope.length}/${providers.length} scope=[${[...usable].join(",")}] verified=${verified ? verified.size : "none"} ${describe(picks)} agents_changed=${changed}`,
     )
   }
 
@@ -237,7 +286,23 @@ export default async ({ client, directory }) => {
       // Best-effort live refinement. Never awaited: the config hook runs during
       // startup and a pending server call here blocks (or times out) init.
       liveProviders()
-        .then((providers) => apply(cfg, providers, "live"))
+        .then((providers) => {
+          const next = new Set()
+          for (const p of providers) {
+            for (const [id, m] of Object.entries(p.models ?? {})) {
+              if (m.tool_call !== false && m.status !== "deprecated") next.add(`${p.id}/${id}`)
+            }
+          }
+          verified = next
+          try {
+            const path = verifiedPath()
+            mkdirSync(dirname(path), { recursive: true })
+            writeFileSync(path, JSON.stringify({ updatedAt: new Date().toISOString(), available: [...next] }))
+          } catch (e) {
+            log(`verified catalog write failed: ${e}`)
+          }
+          apply(cfg, providers, "live")
+        })
         .catch((e) => log(`live refresh failed: ${e}`))
     },
   }
