@@ -1,0 +1,17 @@
+{
+  "name": "tg-code-sidebar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./dist/tui.js",
+      "types": "./dist/tui.d.ts"
+    }
+  },
+  "dependencies": {
+    "@opencode-ai/plugin": "^1.14.29",
+    "@opentui/solid": "^0.9.9",
+    "solid-js": "^1.9.16"
+  }
+}
