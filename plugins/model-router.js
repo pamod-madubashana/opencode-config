@@ -3,18 +3,22 @@
 // startup, so subagents never pin a model ID that the free catalog has dropped.
 // Tiers: heavy (planners/reviewers), code (pro/refactor agents), fast (explore/research).
 // Ranking: tool-call support required; deprecated excluded; free-only when any free
-// model qualifies (falls back to the full pool otherwise).
+// model qualifies (falls back to the full pool otherwise). Tiers get distinct picks
+// when enough models qualify, so agents don't all collapse onto one model.
 //
 // Catalog sources, in order:
 //   1. ~/.cache/opencode/models.json — synchronous, so it works inside the config hook.
-//   2. client.provider.list(...)     — background refinement. The config hook runs during
+//   2. https://opencode.ai/inference/go/v1/models — limited-time unlimited free models
+//      (cost 0 + go.monthly_usage null), excluding go.limited_regions models.
+//   3. client.provider.list(...) — background refinement. The config hook runs during
 //      init, when the server call can time out, so it must never gate startup.
 //
 // The cache holds every provider on models.dev (200+) and lists models that are no
 // longer actually served (e.g. beam-free), so ranking is scoped both to providers
 // the config references and to the last live-verified availability set persisted by
 // a successful client.provider.list(...) call. That prevents pinning a cache-only
-// model before the live refresh completes.
+// model before the live refresh completes, and filters out region-restricted models
+// that the Go endpoint advertises but this install cannot call.
 //
 // Progress is appended to <data>/opencode/log/model-router.log, which remains
 // the source of truth. Console output is suppressed by default to avoid a TUI
@@ -49,6 +53,7 @@ const AGENT_TIER = {
 const DEFAULT_TIER = "code"
 const CATALOG_TIMEOUT_MS = 5_000
 const VERIFIED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000
+const GO_MODELS_URL = "https://opencode.ai/inference/go/v1/models"
 
 const cachePath = () =>
   process.env.XDG_CACHE_HOME
@@ -59,6 +64,11 @@ const verifiedPath = () =>
   process.env.XDG_CACHE_HOME
     ? `${process.env.XDG_CACHE_HOME}/opencode/model-router-verified.json`
     : `${homedir()}/.cache/opencode/model-router-verified.json`
+
+const goFreePath = () =>
+  process.env.XDG_CACHE_HOME
+    ? `${process.env.XDG_CACHE_HOME}/opencode/model-router-go-free.json`
+    : `${homedir()}/.cache/opencode/model-router-go-free.json`
 
 const logPath = () =>
   process.env.XDG_DATA_HOME
@@ -74,6 +84,25 @@ const log = (msg) => {
     appendFileSync(logPath(), `[${new Date().toISOString()}] ${msg}\n`)
   } catch {
     // logging must never break plugin load
+  }
+}
+
+const writeState = (path, data) => {
+  try {
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify({ updatedAt: new Date().toISOString(), ...data }))
+  } catch (e) {
+    log(`state write failed (${path}): ${e}`)
+  }
+}
+
+const readState = (path) => {
+  try {
+    const json = JSON.parse(readFileSync(path, "utf8"))
+    if (Date.now() - Date.parse(json.updatedAt ?? 0) > VERIFIED_MAX_AGE_MS) return null
+    return json
+  } catch {
+    return null
   }
 }
 
@@ -98,7 +127,7 @@ const withTimeout = (promise) => {
   let timeout
   const timedOut = new Promise((_, reject) => {
     timeout = setTimeout(
-      () => reject(new Error(`provider catalog request timed out after ${CATALOG_TIMEOUT_MS}ms`)),
+      () => reject(new Error(`catalog request timed out after ${CATALOG_TIMEOUT_MS}ms`)),
       CATALOG_TIMEOUT_MS,
     )
   })
@@ -113,9 +142,9 @@ const score = (m, tier) => {
   const reason = m.reasoning ? 1 : 0
   const flashish = /flash|lightning|mini|small|nano/i.test(m.id) ? 1 : 0
 
-  if (tier === "heavy") return reason * 35 + ctx * 30 + out * 20 + free * 15
-  if (tier === "code") return ctx * 35 + out * 25 + reason * 20 + free * 20
-  return flashish * 30 + free * 30 + ctx * 15 + out * 10 + (reason ? 5 : 0)
+  if (tier === "heavy") return reason * 40 + ctx * 30 + out * 25 + free * 5 - flashish * 15
+  if (tier === "code") return ctx * 35 + out * 25 + reason * 15 + free * 20 - flashish * 5
+  return flashish * 35 + free * 30 + ctx * 10 + out * 5 + reason * 5
 }
 
 const rank = (models, preferredProvider, tier) => {
@@ -131,7 +160,20 @@ const rank = (models, preferredProvider, tier) => {
     .sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref))
 }
 
-const toCatalog = (providers, verified) => {
+const pickTiers = (models, preferredProvider) => {
+  const used = new Set()
+  const picks = {}
+  for (const tier of ["heavy", "code", "fast"]) {
+    const candidate = rank(models, preferredProvider, tier).find((r) => !used.has(r.ref))
+    if (candidate) {
+      picks[tier] = candidate.ref
+      used.add(candidate.ref)
+    }
+  }
+  return picks
+}
+
+const toCatalog = (providers, verified, goFree) => {
   const models = []
   const available = new Set()
 
@@ -145,36 +187,69 @@ const toCatalog = (providers, verified) => {
     }
   }
 
+  for (const m of goFree ?? []) {
+    const ref = `${m.providerID}/${m.id}`
+    if (verified && !verified.has(ref)) continue
+    if (models.some((x) => `${x.providerID}/${x.id}` === ref)) continue
+    models.push(m)
+    available.add(ref)
+  }
+
   const preferred = providers.find((p) => p.id === "opencode")?.id ?? providers[0]?.id
   return {
     available,
     count: models.length,
-    picks: {
-      heavy: rank(models, preferred, "heavy")[0]?.ref,
-      code: rank(models, preferred, "code")[0]?.ref,
-      fast: rank(models, preferred, "fast")[0]?.ref,
-    },
+    picks: pickTiers(models, preferred),
   }
 }
 
 const describe = (p) => `heavy=${p.heavy} code=${p.code} fast=${p.fast}`
 
+const goFreeModels = (json) => {
+  const data = Array.isArray(json) ? json : json?.data
+  if (!Array.isArray(data)) throw new Error("Go models response missing data array")
+
+  const models = []
+  const skipped = []
+  for (const m of data) {
+    const price = m.cost?.text
+    const unlimited =
+      (price?.input?.price ?? 1) === 0 &&
+      (price?.output?.price ?? 1) === 0 &&
+      m.go?.monthly_usage === null
+    if (
+      m.type !== "chat" ||
+      m.status === "deprecated" ||
+      m.capabilities?.tools?.supported !== true ||
+      !unlimited
+    ) {
+      continue
+    }
+    if (m.go?.limited_regions === true) {
+      skipped.push(`${m.id}(region-limited)`)
+      continue
+    }
+    models.push({
+      id: m.id,
+      providerID: "opencode",
+      name: m.name,
+      tool_call: true,
+      reasoning: m.capabilities?.reasoning?.supported === true,
+      limit: { context: m.limit?.context ?? 0, output: m.limit?.output ?? 0 },
+      cost: { input: 0, output: 0 },
+    })
+  }
+  if (skipped.length) log(`go-free skipped: ${skipped.join(", ")}`)
+  return models
+}
+
 export default async ({ client, directory }) => {
   let picks = { heavy: undefined, code: undefined, fast: undefined }
   let available = new Set()
   let usable = null
-  let verified = (() => {
-    try {
-      const json = JSON.parse(readFileSync(verifiedPath(), "utf8"))
-      const refs = Array.isArray(json?.available) ? json.available : []
-      if (!refs.length || Date.now() - Date.parse(json.updatedAt ?? 0) > VERIFIED_MAX_AGE_MS) {
-        return null
-      }
-      return new Set(refs)
-    } catch {
-      return null
-    }
-  })()
+  let verified = readState(verifiedPath())?.available
+  verified = Array.isArray(verified) && verified.length ? new Set(verified) : null
+  let goFree = readState(goFreePath())?.models ?? []
 
   // Providers this install can actually call: those already referenced by the
   // config (agent models, model/small_model) plus explicit `provider:` entries.
@@ -213,7 +288,7 @@ export default async ({ client, directory }) => {
       return
     }
 
-    const next = toCatalog(inScope, verified)
+    const next = toCatalog(inScope, verified, goFree)
     picks = next.picks
     available = next.available
 
@@ -247,7 +322,7 @@ export default async ({ client, directory }) => {
     }
 
     log(
-      `${source}: catalog=${next.count} providers=${inScope.length}/${providers.length} scope=[${[...usable].join(",")}] verified=${verified ? verified.size : "none"} ${describe(picks)} agents_changed=${changed}`,
+      `${source}: catalog=${next.count} providers=${inScope.length}/${providers.length} scope=[${[...usable].join(",")}] verified=${verified ? verified.size : "none"} go_free=${goFree.length} ${describe(picks)} agents_changed=${changed}`,
     )
   }
 
@@ -274,6 +349,12 @@ export default async ({ client, directory }) => {
     return providers
   }
 
+  const fetchGoFree = async () => {
+    const res = await withTimeout(fetch(GO_MODELS_URL))
+    if (!res.ok) throw new Error(`Go models HTTP ${res.status}`)
+    return goFreeModels(await res.json())
+  }
+
   return {
     config: async (cfg) => {
       try {
@@ -283,8 +364,8 @@ export default async ({ client, directory }) => {
         log(`cache read failed: ${e}`)
       }
 
-      // Best-effort live refinement. Never awaited: the config hook runs during
-      // startup and a pending server call here blocks (or times out) init.
+      // Best-effort background refinement. Never awaited: the config hook runs
+      // during startup and a pending server call here blocks (or times out) init.
       liveProviders()
         .then((providers) => {
           const next = new Set()
@@ -294,16 +375,27 @@ export default async ({ client, directory }) => {
             }
           }
           verified = next
-          try {
-            const path = verifiedPath()
-            mkdirSync(dirname(path), { recursive: true })
-            writeFileSync(path, JSON.stringify({ updatedAt: new Date().toISOString(), available: [...next] }))
-          } catch (e) {
-            log(`verified catalog write failed: ${e}`)
-          }
+          writeState(verifiedPath(), { available: [...next] })
           apply(cfg, providers, "live")
         })
         .catch((e) => log(`live refresh failed: ${e}`))
+
+      fetchGoFree()
+        .then((models) => {
+          goFree = models
+          writeState(goFreePath(), { models })
+          log(`go-free discovered: ${models.map((m) => m.id).join(", ") || "none"}`)
+          const liveFree = verified
+            ? models.filter((m) => verified.has(`${m.providerID}/${m.id}`))
+            : []
+          if (liveFree.length) {
+            log(`go-free live-available: ${liveFree.map((m) => m.id).join(", ")}`)
+            apply(cfg, [{ id: "opencode", models: {} }], "go-free")
+          } else {
+            log("go-free: none of the unlimited free models are live-available in this region")
+          }
+        })
+        .catch((e) => log(`go-free refresh failed: ${e}`))
     },
   }
 }
